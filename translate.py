@@ -146,7 +146,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
         "block_count": len(all_blocks),
         "blocks": all_blocks,
     }
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     italics = sum(len(b["italic_ranges"]) for b in all_blocks)
     print(f"Extracted {len(all_blocks)} blocks across {len(doc)} pages")
     print(f"Italic spans: {italics}")
@@ -228,7 +228,16 @@ def cmd_render(args: argparse.Namespace) -> None:
     if missing:
         sys.exit(f"ERROR: Charis fonts missing in {FONTS_DIR}: {missing}")
 
-    blocks_payload = json.loads(blocks_path.read_text())
+    if out.resolve() == inp.resolve() or (out.exists() and out.samefile(inp)):
+        sys.exit("ERROR: output must not overwrite the source PDF")
+    if out.resolve() in {blocks_path.resolve(), trans_path.resolve()} or (
+        trans_path.is_dir() and out.resolve().is_relative_to(trans_path.resolve())
+    ):
+        sys.exit("ERROR: output must not overwrite input metadata")
+
+    blocks_payload = json.loads(blocks_path.read_text(encoding="utf-8"))
+    if file_hash(inp) != blocks_payload.get("input_hash"):
+        sys.exit("ERROR: input hash mismatch with blocks.json; extract again")
     translations: dict = {}
     if trans_path.is_dir():
         shards = sorted(trans_path.glob("*.json"))
@@ -236,17 +245,13 @@ def cmd_render(args: argparse.Namespace) -> None:
             sys.exit(f"ERROR: no *.json shards in {trans_path}")
         for shard in shards:
             try:
-                translations.update(json.loads(shard.read_text()))
+                translations.update(json.loads(shard.read_text(encoding="utf-8")))
             except Exception as e:
-                print(f"WARNING: skipping malformed shard {shard.name}: {e}", file=sys.stderr)
+                sys.exit(f"ERROR: malformed translation shard {shard.name}: {e}")
         print(f"Loaded {len(translations)} translations from {len(shards)} shards in {trans_path}")
     else:
-        translations = json.loads(trans_path.read_text())
+        translations = json.loads(trans_path.read_text(encoding="utf-8"))
         print(f"Loaded {len(translations)} translations from {trans_path}")
-
-    fhash = file_hash(inp)
-    if fhash != blocks_payload.get("input_hash"):
-        print(f"WARNING: input hash mismatch with blocks.json — proceeding anyway", file=sys.stderr)
 
     archive = fitz.Archive(str(FONTS_DIR))
     doc = fitz.open(str(inp))
@@ -282,6 +287,9 @@ def cmd_render(args: argparse.Namespace) -> None:
                 overflow.append((pnum + 1, b["idx"]))
             rendered += 1
 
+    if overflow:
+        doc.close()
+        sys.exit(f"ERROR: {len(overflow)} blocks did not fit; output not written")
     doc.save(str(out), garbage=4, deflate=True)
     doc.close()
 
